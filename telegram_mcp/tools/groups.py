@@ -5,6 +5,7 @@ from typing import Literal, get_args
 from mcp.server.fastmcp.exceptions import ToolError
 
 from telegram_mcp.runtime import *
+from telegram_mcp.runtime import _is_flood_wait
 
 
 @mcp.tool(
@@ -401,7 +402,9 @@ async def create_channel(
         result = await cl(
             functions.channels.CreateChannelRequest(title=title, about=about, megagroup=megagroup)
         )
-        return f"Channel '{sanitize_name(title)}' created with ID: {result.chats[0].id}"
+        return (
+            f"Channel '{sanitize_name(title)}' created with ID: {get_marked_id(result.chats[0])}"
+        )
     except Exception as e:
         return log_and_format_error(
             "create_channel", e, title=title, about=about, megagroup=megagroup
@@ -1678,7 +1681,9 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
         try:
             # Try to check invite info first (will often fail if not a member)
             invite_info = await cl(functions.messages.CheckChatInviteRequest(hash=hash_part))
-        except Exception:
+        except Exception as check_err:
+            if _is_flood_wait(check_err):
+                raise
             # This often fails if not a member - just continue
             pass
 
@@ -1767,14 +1772,6 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
         # Try checking the invite before joining
         invite_info = None
         try:
-            from telethon.errors import (
-                InviteHashExpiredError,
-                InviteHashInvalidError,
-                UserAlreadyParticipantError,
-                ChatAdminRequiredError,
-                UsersTooMuchError,
-            )
-
             # Try to check invite info first (will often fail if not a member)
             invite_info = await cl(functions.messages.CheckChatInviteRequest(hash=hash))
         except Exception:

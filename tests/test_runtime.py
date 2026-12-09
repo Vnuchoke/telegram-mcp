@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import os
 import sys
@@ -11,6 +10,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData, ToolAnnotations
+from telethon.sessions import MemorySession, SQLiteSession
 from telethon.tl.types import Channel, Chat, PeerUser, User
 
 import main
@@ -183,6 +183,8 @@ def test_get_exposed_tools_mode_rejects_empty_allowlist():
         ("read-only-read_tool", "read-only-read_tool"),
         ("read-only+send_tool-read_tool", "read-only+send_tool-read_tool"),
         ("read-only+send_tool,write_tool-read_tool,", "read-only+send_tool,write_tool-read_tool"),
+        ("none+send_tool", "none+send_tool"),
+        (" NONE+ read_tool , send_tool , ", "none+read_tool,send_tool"),
     ],
 )
 def test_get_exposed_tools_mode_normalises(value, expected):
@@ -200,13 +202,37 @@ def test_parse_exposed_tools_mode_reads_env(monkeypatch):
 
 @pytest.mark.parametrize(
     "value",
-    ["", "none", "allx", "read-onlyx", "read_only", "readonly-write_tool", "-write_tool"],
+    ["", "allx", "read-onlyx", "read_only", "readonly-write_tool", "-write_tool"],
 )
 def test_get_exposed_tools_mode_rejects_unknown_base(value):
     with pytest.raises(SystemExit) as excinfo:
         runtime._get_exposed_tools_mode(value)
 
-    assert "Expected one of: all, read-only." in str(excinfo.value)
+    assert "Expected one of: all, read-only, none+tool,tool." in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", ["none", "none-read_tool"])
+def test_get_exposed_tools_mode_rejects_none_without_allowlist(value):
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode(value)
+
+    assert "requires a '+tool,tool' allowlist" in str(excinfo.value)
+
+
+def test_get_exposed_tools_mode_rejects_empty_none_allowlist():
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode("none+")
+
+    assert "at least one tool" in str(excinfo.value)
+
+
+def test_get_exposed_tools_mode_rejects_exclusions_with_none():
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._get_exposed_tools_mode("none+send_tool-write_tool")
+
+    message = str(excinfo.value)
+    assert "cannot be used with none" in message
+    assert "underscores" in message
 
 
 @pytest.mark.parametrize("value", ["all-", "read-only-", "read-only+send_tool-", "all- , "])
@@ -400,6 +426,39 @@ def test_apply_exposed_tools_exclusions_on_registered_tools(mode):
     assert _tool_names(server) == base_exposed - set(selected.exclusions)
     assert sorted(excluded) == sorted(selected.exclusions)
     assert set(hidden) == before - base_exposed
+
+
+def test_apply_exposed_tools_none_allowlist_exposes_only_named_tools():
+    server = _synthetic_mcp_with_two_writes()
+
+    result = runtime._apply_exposed_tools_mode(server, "none+send_tool")
+
+    assert _tool_names(server) == {"send_tool"}
+    assert sorted(result.hidden) == ["read_tool", "write_tool"]
+    assert result.excluded == []
+
+
+def test_apply_exposed_tools_none_allowlist_rejects_unknown_tool():
+    server = _synthetic_mcp_with_two_writes()
+
+    with pytest.raises(SystemExit) as excinfo:
+        runtime._apply_exposed_tools_mode(server, "none+send_mesage")
+
+    assert "send_mesage" in str(excinfo.value)
+    assert _tool_names(server) == {"read_tool", "write_tool", "send_tool"}
+
+
+def test_apply_exposed_tools_none_allowlist_on_registered_tools():
+    server = _copy_of_registered_tools()
+    before = _tool_names(server)
+
+    hidden, excluded = runtime._apply_exposed_tools_mode(
+        server, "none+search_public_chats,save_draft"
+    )
+
+    assert _tool_names(server) == {"search_public_chats", "save_draft"}
+    assert set(hidden) == before - {"search_public_chats", "save_draft"}
+    assert excluded == []
 
 
 def _synthetic_mcp_with_file_tools():
@@ -1219,6 +1278,23 @@ def test_message_formatting_sender_and_engagement_helpers():
     assert runtime.get_engagement_dict(SimpleNamespace()) is None
 
 
+@pytest.mark.parametrize(
+    ("message", "expected", "text"),
+    [
+        (
+            SimpleNamespace(views=0, forwards=0),
+            {"views": 0, "forwards": 0},
+            " | views:0, forwards:0",
+        ),
+        (SimpleNamespace(reactions=SimpleNamespace()), {"reactions": 0}, " | reactions:0"),
+        (SimpleNamespace(views=None, forwards=4), {"forwards": 4}, " | forwards:4"),
+    ],
+)
+def test_engagement_formats_preserve_zero_and_missing_values(message, expected, text):
+    assert runtime.get_engagement_dict(message) == expected
+    assert runtime.get_engagement_info(message) == text
+
+
 def test_log_and_format_error_returns_custom_and_generated_messages(caplog):
     custom = runtime.log_and_format_error(
         "validate_user",
@@ -1829,6 +1905,27 @@ def test_resolve_session_path_special_cases():
     assert runtime._resolve_session_path(":memory:") == ":memory:"
     abs_path = os.path.abspath("some/path/my_session.session")
     assert runtime._resolve_session_path(abs_path) == abs_path
+
+
+def test_build_client_keeps_memory_session_in_memory(tmp_path, monkeypatch):
+    """':memory:' must not turn into a ':memory:.session' file; Windows cannot create one."""
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client(":memory:", "default")
+
+    assert type(client.session) is MemorySession
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_build_client_named_session_is_still_a_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client("named", "default")
+    try:
+        assert type(client.session) is SQLiteSession
+        assert client.session.filename.endswith("named.session")
+    finally:
+        client.session.close()
 
 
 def test_resolve_session_path_resolves_existing_in_project_root(tmp_path, monkeypatch):
